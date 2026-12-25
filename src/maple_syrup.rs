@@ -94,6 +94,7 @@ pub struct MapleSyrup {
 pub struct MatchedTrip {
     pub trip_id: CompactString,
     pub trip_start_seconds: u32,
+    origin_seconds: u32,
     pub pattern: Arc<StopPattern>,
 }
 
@@ -102,6 +103,17 @@ impl MatchedTrip {
     /// Successful matches advance the index; misses leave it unchanged.
     pub fn next_stop_sequence(&self, id: &str, cursor: &mut usize) -> Option<u32> {
         self.pattern.next_stop(id, cursor)
+    }
+
+    // The cursor points one past the matched occurrence, including on loop trips.
+    pub fn scheduled_times_after_match(&self, cursor: usize) -> (Option<u32>, Option<u32>) {
+        let Some(stop) = cursor.checked_sub(1).and_then(|i| self.pattern.stops.get(i)) else {
+            return (None, None);
+        };
+        (
+            stop.arrival_offset.map(|offset| self.origin_seconds + offset),
+            stop.departure_offset.map(|offset| self.origin_seconds + offset),
+        )
     }
 }
 
@@ -204,6 +216,7 @@ impl MapleSyrup {
         MatchedTrip {
             trip_id: trip.id.clone(),
             trip_start_seconds: trip.earliest_departure.unwrap_or(0),
+            origin_seconds: trip.origin_seconds,
             pattern: Arc::clone(&self.patterns[trip.pattern_index as usize]),
         }
     }

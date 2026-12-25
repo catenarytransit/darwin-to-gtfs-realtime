@@ -88,6 +88,35 @@ impl GTFSManager {
         None
     }
 
+    // Validate an exact trip ID and operating date after a static refresh.
+    pub fn trip_runs_on_date(&self, id: &str, date: NaiveDate) -> bool {
+        let data = self.data.read().unwrap();
+        data.maple.trip(id).is_some_and(|trip|
+            Self::service_runs_on_date(&data, &trip.service_id, date))
+    }
+
+    #[cfg(test)]
+    pub fn set_test_trip(&self, trip_id: &str, dates: &[NaiveDate]) {
+        let stop = Arc::new(gtfs_structures::Stop { id: "STOP".into(), ..Default::default() });
+        let mut data = GtfsData::default();
+        data.tiploc_map.insert("STOP".into(), "STOP".into());
+        let trip = gtfs_structures::Trip {
+            id: trip_id.into(), route_id: "route".into(), service_id: "service".into(),
+            stop_times: vec![gtfs_structures::StopTime {
+                stop, stop_sequence: 1, arrival_time: Some(12 * 3600),
+                departure_time: Some(12 * 3600 + 60), ..Default::default()
+            }],
+            ..Default::default()
+        };
+        data.maple = MapleSyrup::from_trips(HashMap::from([(trip_id.to_owned(), trip)]));
+        let mut entries = dates.iter().map(|date| CalendarDate {
+            service_id: "service".into(), date: *date, exception_type: Exception::Added,
+        }).collect::<Vec<_>>();
+        entries.sort_by_key(|entry| entry.date);
+        data.calendar_dates.insert("service".into(), entries);
+        *self.data.write().unwrap() = data;
+    }
+
     fn service_runs_on_date(data: &GtfsData, service_id: &str, date: NaiveDate) -> bool {
         if let Some(exceptions) = data.calendar_dates.get(service_id) {
             let pos = exceptions.partition_point(|entry| entry.date < date);

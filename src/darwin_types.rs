@@ -7,13 +7,17 @@ pub struct Pport {
     #[serde(rename = "uR")]
     pub update_record: Option<UpdateRecord>,
     #[serde(rename = "sR")]
-    pub schedule_record: Option<ScheduleRecord>,
+    pub schedule_record: Option<UpdateRecord>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct UpdateRecord {
     #[serde(rename = "@updateOrigin")]
     pub update_origin: Option<CompactString>,
+    #[serde(rename = "schedule", default)]
+    pub schedules: Vec<Schedule>,
+    #[serde(rename = "deactivated", default)]
+    pub deactivated: Vec<DeactivatedSchedule>,
     #[serde(rename = "TS", default)]
     pub train_status: Vec<TrainStatus>,
     #[serde(rename = "TO", default)]
@@ -56,9 +60,9 @@ pub struct Coach {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct ScheduleRecord {
-    #[serde(rename = "schedule")]
-    pub schedule: Option<Vec<Schedule>>,
+pub struct DeactivatedSchedule {
+    #[serde(rename = "@rid")]
+    pub rid: CompactString,
 }
 
 #[derive(Debug, Deserialize)]
@@ -69,6 +73,51 @@ pub struct Schedule {
     pub uid: CompactString,
     #[serde(rename = "@ssd")]
     pub ssd: CompactString,
+    #[serde(rename = "@deleted", default)]
+    pub deleted: bool,
+    #[serde(rename = "@isActive")]
+    pub is_active: Option<bool>,
+    #[serde(rename = "$value", default)]
+    pub locations: Vec<ScheduleElement>,
+}
+
+#[derive(Debug, Deserialize)]
+pub enum ScheduleElement {
+    #[serde(rename = "OR")]
+    Origin(ScheduleLocation),
+    #[serde(rename = "IP")]
+    Intermediate(ScheduleLocation),
+    #[serde(rename = "DT")]
+    Destination(ScheduleLocation),
+    #[serde(rename = "OPOR")]
+    OperationalOrigin(ScheduleLocation),
+    #[serde(rename = "OPIP")]
+    OperationalIntermediate(ScheduleLocation),
+    #[serde(rename = "OPDT")]
+    OperationalDestination(ScheduleLocation),
+    #[serde(rename = "PP")]
+    Passing(ScheduleLocation),
+    #[serde(rename = "cancelReason")]
+    CancelReason(LateReason),
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ScheduleLocation {
+    #[serde(rename = "@can", default)]
+    pub canceled: bool,
+}
+
+impl Schedule {
+    /// A cancellation reason can also describe a part-cancellation. Only mark
+    /// the whole trip canceled when all its passenger calling points say can=true.
+    pub fn whole_trip_canceled(&self) -> bool {
+        let mut calls = self.locations.iter().filter_map(|loc| match loc {
+            ScheduleElement::Origin(loc) | ScheduleElement::Intermediate(loc)
+            | ScheduleElement::Destination(loc) => Some(loc.canceled),
+            _ => None,
+        }).peekable();
+        calls.peek().is_some() && calls.all(|canceled| canceled)
+    }
 }
 
 #[derive(Debug, Deserialize)]

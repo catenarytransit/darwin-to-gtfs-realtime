@@ -1,4 +1,4 @@
-use crate::state::AppState;
+use crate::state::{AppState, instance_key};
 use compact_str::CompactString;
 
 use anyhow::Result;
@@ -29,7 +29,7 @@ pub fn save_state(state: &AppState, dir: &str) -> Result<()> {
     f.write_all(&buf)?;
 
     // 2. Save Platforms V2 (Bincode)
-    let platforms_v2_path = format!("{}/platforms_v2.bin", dir);
+    let platforms_v2_path = format!("{}/platforms_by_instance.bin", dir);
     // Collect DashMap to HashMap for serialization
     let mut v2_map = std::collections::HashMap::new();
     for r in state.platforms_v2.iter() {
@@ -37,6 +37,10 @@ pub fn save_state(state: &AppState, dir: &str) -> Result<()> {
     }
     let f = File::create(platforms_v2_path)?;
     bincode::serialize_into(f, &v2_map)?;
+
+    let rid_map: std::collections::HashMap<CompactString, CompactString> =
+        state.rid_to_trip_id.iter().map(|r| (r.key().clone(), r.value().clone())).collect();
+    bincode::serialize_into(File::create(format!("{dir}/rid_by_instance.bin"))?, &rid_map)?;
 
     // 3. Save Formations V2 (Bincode)
     let formations_path = format!("{}/formations.bin", dir);
@@ -71,9 +75,19 @@ pub fn load_state(state: &AppState, dir: &str) -> Result<()> {
 
         if let Ok(msg) = FeedMessage::decode(&buf[..]) {
             for entity in msg.entity {
-                state
-                    .trip_updates
-                    .insert(CompactString::from(entity.id.clone()), entity);
+                let Some(trip) = crate::gc::descriptor(&entity) else { continue; };
+                let Some(id) = trip.trip_id.as_deref() else { continue; };
+                let Some(date) = trip.start_date.as_deref()
+                    .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y%m%d").ok())
+                else { continue; };
+                let key = instance_key(id, date);
+                // Legacy records keyed only by static ID can contain forecasts
+                // from several dates. Do not migrate ambiguous data.
+                if entity.id == key.as_str()
+                    || (entity.vehicle.is_some() && entity.id == format!("{key}_VP"))
+                {
+                    state.trip_updates.insert(CompactString::from(entity.id.clone()), entity);
+                }
             }
             println!("Loaded {} trips from disk.", state.trip_updates.len());
         }
@@ -82,7 +96,7 @@ pub fn load_state(state: &AppState, dir: &str) -> Result<()> {
     // Platform loading removed
 
     // Load Platforms V2 (Bincode)
-    let platforms_v2_path = format!("{}/platforms_v2.bin", dir);
+    let platforms_v2_path = format!("{}/platforms_by_instance.bin", dir);
     if Path::new(&platforms_v2_path).exists() {
         let f = File::open(platforms_v2_path)?;
         let v2_map: std::collections::HashMap<CompactString, Vec<crate::state::PlatformInfo>> =
@@ -95,6 +109,15 @@ pub fn load_state(state: &AppState, dir: &str) -> Result<()> {
             "Loaded platforms_v2 for {} trips.",
             state.platforms_v2.len()
         );
+    }
+
+    let rid_path = format!("{dir}/rid_by_instance.bin");
+    if Path::new(&rid_path).exists() {
+        let rid_map: std::collections::HashMap<CompactString, CompactString> =
+            bincode::deserialize_from(File::open(rid_path)?)?;
+        for (rid, key) in rid_map {
+            state.rid_to_trip_id.insert(rid, key);
+        }
     }
 
     // 3. Load Formations (Bincode)
@@ -113,4 +136,44 @@ pub fn load_state(state: &AppState, dir: &str) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gtfs_realtime::{FeedEntity, TripUpdate};
+
+    #[test]
+    fn legacy_undated_keys_are_discarded_and_dated_records_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let make = |date: &str, key: &str| {
+            let mut tu = TripUpdate::default();
+            tu.trip.trip_id = Some("A123_hash".into());
+            tu.trip.start_date = Some(date.into());
+            FeedEntity { id: key.into(), trip_update: Some(tu), ..Default::default() }
+        };
+        let mut msg = FeedMessage::default();
+        msg.header.gtfs_realtime_version = "2.0".into();
+        msg.entity = vec![
+            make("20261224", "A123_hash"),
+            make("20261224", "A123_hash@20261224"),
+            make("20261225", "A123_hash@20261225"),
+        ];
+        std::fs::write(dir.path().join("trips.pb"), msg.encode_to_vec()).unwrap();
+        let state = AppState::new("http://localhost".into());
+        load_state(&state, path).unwrap();
+        assert_eq!(state.trip_updates.len(), 2);
+        assert!(!state.trip_updates.contains_key("A123_hash"));
+        state.rid_to_trip_id.insert("rid".into(), "A123_hash@20261225".into());
+        state.platforms_v2.insert("A123_hash@20261225".into(), vec![crate::state::PlatformInfo {
+            stop_id: "STOP".into(), sequence: 1, platform: "2".into(),
+        }]);
+        save_state(&state, path).unwrap();
+        let restored = AppState::new("http://localhost".into());
+        load_state(&restored, path).unwrap();
+        assert_eq!(restored.trip_updates.len(), 2);
+        assert_eq!(restored.rid_to_trip_id.get("rid").unwrap().value().as_str(), "A123_hash@20261225");
+        assert_eq!(restored.platforms_v2.get("A123_hash@20261225").unwrap()[0].platform.as_str(), "2");
+    }
 }

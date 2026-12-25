@@ -1,80 +1,87 @@
-use crate::state::AppState;
-use chrono::Utc;
+use crate::state::{AppState, split_instance_key};
+use chrono::{DateTime, NaiveDate, Utc};
+use chrono_tz::Europe::London;
 use compact_str::CompactString;
+use gtfs_realtime::{FeedEntity, TripDescriptor, trip_descriptor::ScheduleRelationship};
 use std::time::Duration;
 
-pub fn cleanup_old_trips(state: &AppState, threshold: Duration) {
-    let now = Utc::now().timestamp();
-    let threshold_secs = threshold.as_secs() as i64;
+// Permit overnight trips and near-future forecasts, but never let historical
+// service dates accumulate indefinitely (even if an event timestamp is wrong).
+pub fn service_date_in_window(date: NaiveDate, now: DateTime<Utc>) -> bool {
+    let today = now.with_timezone(&London).date_naive();
+    (-1..=1).contains(&date.signed_duration_since(today).num_days())
+}
 
-    // We want to find trips where the LAST stop time update + threshold < now.
-    // Or if there are no stop time updates, maybe use start_date?
-    // Let's iterate over trip_updates.
+pub fn descriptor(entity: &FeedEntity) -> Option<&TripDescriptor> {
+    entity.trip_update.as_ref().map(|tu| &tu.trip)
+        .or_else(|| entity.vehicle.as_ref()?.trip.as_ref())
+}
 
-    let mut trips_to_remove: Vec<CompactString> = Vec::new();
+pub fn current_entity(state: &AppState, entity: &FeedEntity, now: DateTime<Utc>, threshold: Duration) -> bool {
+    let Some(trip) = descriptor(entity) else { return false; };
+    let Some(id) = trip.trip_id.as_deref() else { return false; };
+    let Some(date) = trip.start_date.as_deref()
+        .and_then(|s| NaiveDate::parse_from_str(s, "%Y%m%d").ok()) else { return false; };
+    if !service_date_in_window(date, now) { return false; }
+    if state.gtfs.has_data() && !state.gtfs.trip_runs_on_date(id, date) { return false; }
 
-    for r in state.trip_updates.iter() {
-        let trip_id = r.key();
-        let entity = r.value();
+    let last_event = entity.trip_update.as_ref().and_then(|tu| {
+        tu.stop_time_update.iter()
+            .flat_map(|stu| [&stu.arrival, &stu.departure])
+            .filter_map(|event| event.as_ref()?.time)
+            .max()
+    });
+    match last_event {
+        Some(last) => last.saturating_add(threshold.as_secs() as i64) >= now.timestamp(),
+        // Platform-only and canceled instances may still be useful today or
+        // tomorrow. For yesterday, retain only recently received data.
+        None => date >= now.with_timezone(&London).date_naive()
+            || entity.trip_update.as_ref().and_then(|tu| tu.timestamp)
+                .is_some_and(|last| last.saturating_add(threshold.as_secs()) >= now.timestamp() as u64),
+    }
+}
 
-        let mut max_time: Option<i64> = None;
+pub fn publishable(entity: &FeedEntity) -> bool {
+    entity.trip_update.as_ref().is_some_and(|tu| {
+        tu.trip.schedule_relationship == Some(ScheduleRelationship::Canceled as i32)
+            || tu.delay.is_some()
+            || tu.stop_time_update.iter().any(|stu| {
+                [&stu.arrival, &stu.departure].into_iter()
+                    .any(|event| event.as_ref().is_some_and(|e| e.time.is_some() || e.delay.is_some()))
+            })
+    })
+}
 
-        if let Some(tu) = &entity.trip_update {
-            for stu in &tu.stop_time_update {
-                if let Some(arrival) = &stu.arrival {
-                    if let Some(t) = arrival.time {
-                        max_time = Some(max_time.map_or(t, |m| m.max(t)));
-                    }
-                }
-                if let Some(departure) = &stu.departure {
-                    if let Some(t) = departure.time {
-                        max_time = Some(max_time.map_or(t, |m| m.max(t)));
-                    }
-                }
-            }
-        }
-
-        // Check if expired
-        if let Some(last_activity) = max_time {
-            if last_activity + threshold_secs < now {
-                trips_to_remove.push(trip_id.clone());
-            }
-        } else {
-            // If no time data, maybe it's very old? Or very new?
-            // Safest is to keep it unless we can prove it's old.
-            // But if we have start_date, we could use that.
-            // For now, let's only remove if we have explicit time updates that are old.
-            // Actually, if a trip has NO updates, it might be zombie.
-            // But let's stick to the "ended" logic (has times, and they are in the past).
+// Legacy platform and RID endpoints lack a service-date parameter. Prefer the
+// current service day, falling back to yesterday only for an active overnight trip.
+// Upcoming dates must never overwrite today's platform/formation data.
+pub fn select_instance<'a>(
+    state: &AppState, key: &'a str, now: DateTime<Utc>, requested_date: Option<NaiveDate>,
+) -> Option<&'a str> {
+    let (trip_id, date) = split_instance_key(key)?;
+    let today = now.with_timezone(&London).date_naive();
+    if !service_date_in_window(date, now) { return None; }
+    if let Some(requested) = requested_date {
+        if date != requested { return None; }
+    } else {
+        if date > today { return None; }
+        if date < today && state.trip_updates.contains_key(&crate::state::instance_key(trip_id, today)) {
+            return None;
         }
     }
+    let entity = state.trip_updates.get(key)?;
+    current_entity(state, entity.value(), now, Duration::from_secs(3600)).then_some(trip_id)
+}
 
-    let count = trips_to_remove.len();
+pub fn cleanup_old_trips(state: &AppState, threshold: Duration) {
+    let now = Utc::now();
+    let before = state.trip_updates.len();
+    state.trip_updates.retain(|_, entity| current_entity(state, entity, now, threshold));
+    state.platforms_v2.retain(|key, _| state.trip_updates.contains_key(key));
+    state.rid_to_trip_id.retain(|_, key| state.trip_updates.contains_key(key));
+    let count = before.saturating_sub(state.trip_updates.len());
     if count > 0 {
-        println!("GC: Found {} expired trips. Cleaning up...", count);
-
-        // Remove from trip_updates
-        for trip_id in &trips_to_remove {
-            state.trip_updates.remove(trip_id);
-            state.platforms_v2.remove(trip_id);
-        }
-
-        // Clean up rid_to_trip_id
-        // This is a reverse lookup. We need to scan it.
-        // DashMap doesn't support easy retain or remove_by_value without scanning?
-        // We can scan and collect keys to remove.
-        let mut rids_to_remove: Vec<CompactString> = Vec::new();
-        for r in state.rid_to_trip_id.iter() {
-            if trips_to_remove.contains(r.value()) {
-                rids_to_remove.push(r.key().clone());
-            }
-        }
-
-        for rid in rids_to_remove {
-            state.rid_to_trip_id.remove(&rid);
-        }
-
-        println!("GC: Cleanup complete.");
+        println!("GC: Removed {count} expired or obsolete trip instances");
     }
 
     // GC for formations
@@ -97,7 +104,7 @@ pub fn cleanup_old_trips(state: &AppState, threshold: Duration) {
                     .timestamp();
 
                 // 3 days * 24 hours * 3600 seconds = 259200
-                if now > schedule_timestamp + 259200 {
+                if now.timestamp() > schedule_timestamp + 259200 {
                     formations_to_remove.push(rid.clone());
                 }
             }
@@ -113,88 +120,68 @@ pub fn cleanup_old_trips(state: &AppState, threshold: Duration) {
     }
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::AppState;
-    use gtfs_realtime::{
-        FeedEntity, TripUpdate,
-        trip_update::{StopTimeEvent, StopTimeUpdate},
-    };
+    use crate::state::instance_key;
+    use gtfs_realtime::{TripUpdate, trip_update::{StopTimeEvent, StopTimeUpdate}};
+
+    fn entity(id: &str, date: NaiveDate, time: Option<i64>) -> FeedEntity {
+        let mut tu = TripUpdate::default();
+        tu.trip.trip_id = Some(id.to_owned());
+        tu.trip.start_date = Some(date.format("%Y%m%d").to_string());
+        if let Some(time) = time {
+            let mut stu = StopTimeUpdate::default();
+            stu.departure = Some(StopTimeEvent { time: Some(time), ..Default::default() });
+            tu.stop_time_update.push(stu);
+        }
+        FeedEntity { id: instance_key(id, date).to_string(), trip_update: Some(tu), ..Default::default() }
+    }
 
     #[test]
-    fn test_cleanup_old_trips() {
-        // Mock state
-        // creating AppState requires a GTFS URL, but we can pass a dummy one if it doesn't try to load immediately?
-        // AppState::new does generic init. GTFSManager might try something?
-        // GTFSManager::new just sets up structure.
-
-        let state = AppState::new("http://localhost".to_string());
-
-        let now = Utc::now().timestamp();
-
-        // 1. Create Active Trip (Current time)
-        let active_trip_id = CompactString::from("trip_active");
-        let mut active_fe = FeedEntity::default();
-        active_fe.id = active_trip_id.to_string();
-        let mut active_tu = TripUpdate::default();
-        let mut active_stu = StopTimeUpdate::default();
-        active_stu.departure = Some(StopTimeEvent {
-            time: Some(now),
-            delay: None,
-            uncertainty: None,
-            scheduled_time: None,
-        });
-        active_tu.stop_time_update.push(active_stu);
-        active_fe.trip_update = Some(active_tu);
-
-        state.trip_updates.insert(active_trip_id.clone(), active_fe);
-
-        // 2. Create Old Trip (2 hours ago)
-        let old_trip_id = CompactString::from("trip_old");
-        let mut old_fe = FeedEntity::default();
-        old_fe.id = old_trip_id.to_string();
-        let mut old_tu = TripUpdate::default();
-        let mut old_stu = StopTimeUpdate::default();
-        old_stu.departure = Some(StopTimeEvent {
-            time: Some(now - 7200),
-            delay: None,
-            uncertainty: None,
-            scheduled_time: None,
-        }); // 2 hours ago
-        old_tu.stop_time_update.push(old_stu);
-        old_fe.trip_update = Some(old_tu);
-
-        state.trip_updates.insert(old_trip_id.clone(), old_fe);
-
-        // 3. RID mappings
-        state
-            .rid_to_trip_id
-            .insert("rid_active".into(), active_trip_id.clone());
-        state
-            .rid_to_trip_id
-            .insert("rid_old".into(), old_trip_id.clone());
-
-        // Run GC with 1 hour threshold
+    fn expires_empty_and_obsolete_instances_but_preserves_active_overnight() {
+        let state = AppState::new("http://localhost".into());
+        let now = Utc::now();
+        let today = now.with_timezone(&London).date_naive();
+        let yesterday = today.pred_opt().unwrap();
+        let old = yesterday.pred_opt().unwrap();
+        for (rid, date, time) in [
+            ("rid_active", yesterday, Some(now.timestamp())),
+            ("rid_today", today, None),
+            ("rid_empty_old", old, None),
+            ("rid_bad_time", old, Some(now.timestamp() + 3600)),
+            ("rid_finished", today, Some(now.timestamp() - 7200)),
+        ] {
+            let key = instance_key(rid, date);
+            state.trip_updates.insert(key.clone(), entity(rid, date, time));
+            state.rid_to_trip_id.insert(rid.into(), key);
+        }
         cleanup_old_trips(&state, Duration::from_secs(3600));
+        assert_eq!(state.trip_updates.len(), 2);
+        assert_eq!(state.rid_to_trip_id.len(), 2);
+        assert!(state.rid_to_trip_id.contains_key("rid_active"));
+        assert!(state.rid_to_trip_id.contains_key("rid_today"));
+    }
 
-        // Assertions
-        assert!(
-            state.trip_updates.contains_key(&active_trip_id),
-            "Active trip should remain"
-        );
-        assert!(
-            !state.trip_updates.contains_key(&old_trip_id),
-            "Old trip should be removed"
-        );
-
-        assert!(
-            state.rid_to_trip_id.contains_key("rid_active"),
-            "Active RID should remain"
-        );
-        assert!(
-            !state.rid_to_trip_id.contains_key("rid_old"),
-            "Old RID should be removed"
-        );
+    #[test]
+    fn same_static_id_on_two_dates_and_no_empty_publication() {
+        let state = AppState::new("http://localhost".into());
+        let now = Utc::now();
+        let today = now.with_timezone(&London).date_naive();
+        let yesterday = today.pred_opt().unwrap();
+        let old = entity("A12345_hash", yesterday, Some(now.timestamp()));
+        let current = entity("A12345_hash", today, None);
+        assert_ne!(old.id, current.id);
+        assert!(publishable(&old));
+        assert!(!publishable(&current));
+        state.trip_updates.insert(old.id.clone().into(), old);
+        state.trip_updates.insert(current.id.clone().into(), current.clone());
+        assert_eq!(state.trip_updates.len(), 2);
+        assert!(select_instance(&state, &instance_key("A12345_hash", yesterday), now, None).is_none());
+        assert_eq!(select_instance(&state, &instance_key("A12345_hash", yesterday), now, Some(yesterday)), Some("A12345_hash"));
+        let mut canceled = current;
+        canceled.trip_update.as_mut().unwrap().trip.schedule_relationship = Some(ScheduleRelationship::Canceled as i32);
+        assert!(publishable(&canceled));
     }
 }
