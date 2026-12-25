@@ -1,6 +1,6 @@
 pub mod formations;
 use anyhow::Result;
-use chrono::Utc;
+use chrono::{NaiveDate, Utc};
 use flate2::read::GzDecoder;
 use gtfs_realtime::{FeedHeader, FeedMessage};
 
@@ -38,6 +38,17 @@ static NS_RE: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"ns\d+:").unwrap());
 
 
+#[derive(serde::Deserialize)]
+struct InstanceQuery {
+    start_date: Option<String>,
+}
+
+impl InstanceQuery {
+    fn parsed_date(&self) -> std::result::Result<Option<NaiveDate>, chrono::ParseError> {
+        self.start_date.as_deref().map(|date| NaiveDate::parse_from_str(date, "%Y%m%d")).transpose()
+    }
+}
+
 #[cfg(not(target_env = "msvc"))]
 use tikv_jemallocator::Jemalloc;
 
@@ -63,6 +74,7 @@ async fn main() -> Result<()> {
             e
         );
     }
+    gc::cleanup_old_trips(&state, Duration::from_secs(3600));
     state.gtfs.start_updater();
 
     // 4. Persistence Loop
@@ -103,8 +115,15 @@ async fn main() -> Result<()> {
             header.timestamp = Some(Utc::now().timestamp() as u64);
             msg.header = header;
 
-            for r in state.trip_updates.iter() {
-                msg.entity.push(r.value().clone());
+            let now = Utc::now();
+            if state.gtfs.has_data() {
+                for r in state.trip_updates.iter() {
+                    if gc::publishable(r.value())
+                        && gc::current_entity(&state, r.value(), now, Duration::from_secs(3600))
+                    {
+                        msg.entity.push(r.value().clone());
+                    }
+                }
             }
 
             let mut buf = Vec::new();
@@ -118,12 +137,19 @@ async fn main() -> Result<()> {
     let platforms_v2_route = warp::path("platforms-v2")
         .and(warp::get())
         .and(state_filter.clone())
-        .map(|state: Arc<AppState>| {
+        .and(warp::query::<InstanceQuery>())
+        .map(|state: Arc<AppState>, query: InstanceQuery| {
+            let Ok(requested_date) = query.parsed_date() else {
+                return warp::reply::with_status(warp::reply::json(&"Invalid start_date (expected YYYYMMDD)"), warp::http::StatusCode::BAD_REQUEST);
+            };
             let mut data = std::collections::HashMap::new();
+            let now = Utc::now();
             for r in state.platforms_v2.iter() {
-                data.insert(r.key().clone(), r.value().clone());
+                if let Some(id) = gc::select_instance(&state, r.key(), now, requested_date) {
+                    data.insert(id.to_owned(), r.value().clone());
+                }
             }
-            warp::reply::json(&data)
+            warp::reply::with_status(warp::reply::json(&data), warp::http::StatusCode::OK)
         });
 
     // GET /formations
@@ -156,12 +182,19 @@ async fn main() -> Result<()> {
     let rid_to_trip_id_route = warp::path("rid-to-trip-id")
         .and(warp::get())
         .and(state_filter.clone())
-        .map(|state: Arc<AppState>| {
+        .and(warp::query::<InstanceQuery>())
+        .map(|state: Arc<AppState>, query: InstanceQuery| {
+            let Ok(requested_date) = query.parsed_date() else {
+                return warp::reply::with_status(warp::reply::json(&"Invalid start_date (expected YYYYMMDD)"), warp::http::StatusCode::BAD_REQUEST);
+            };
             let mut data = std::collections::HashMap::new();
+            let now = Utc::now();
             for r in state.rid_to_trip_id.iter() {
-                data.insert(r.key().clone(), r.value().clone());
+                if let Some(id) = gc::select_instance(&state, r.value(), now, requested_date) {
+                    data.insert(r.key().clone(), id.to_owned());
+                }
             }
-            warp::reply::json(&data)
+            warp::reply::with_status(warp::reply::json(&data), warp::http::StatusCode::OK)
         });
 
     let routes = gtfs_rt_route

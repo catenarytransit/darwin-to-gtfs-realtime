@@ -1,5 +1,6 @@
 use crate::static_data::GTFSManager;
 use compact_str::CompactString;
+use chrono::NaiveDate;
 use dashmap::DashMap;
 use gtfs_realtime::FeedEntity;
 
@@ -17,12 +18,12 @@ pub struct PlatformInfo {
 }
 
 pub struct AppState {
-    // Map TripID -> GTFS-RT Entity (TripUpdate)
+    // Map dated instance ID -> GTFS-RT Entity (TripUpdate or consist metadata)
     pub trip_updates: DashMap<CompactString, FeedEntity>,
 
     // platforms field REMOVED
 
-    // Map TripID -> List of Platform Info (V2 Schema)
+    // Map dated instance ID -> List of Platform Info (V2 Schema)
     pub platforms_v2: DashMap<CompactString, Vec<PlatformInfo>>,
 
     // Map RID -> Formations
@@ -35,7 +36,7 @@ pub struct AppState {
     // Let's store by ID.
     pub station_messages: DashMap<CompactString, String>, // ID -> Msg Content
 
-    // Map RID -> TripID (for TrainOrder and Loading lookups)
+    // Map RID -> dated instance ID (for TrainOrder and Loading lookups)
     pub rid_to_trip_id: DashMap<CompactString, CompactString>,
 
     pub gtfs: GTFSManager,
@@ -53,4 +54,14 @@ impl AppState {
             gtfs: GTFSManager::new(gtfs_url),
         }
     }
+}
+
+/// GTFS trip_id identifies a schedule, not an operating-day instance.
+pub fn instance_key(trip_id: &str, service_date: NaiveDate) -> CompactString {
+    CompactString::from(format!("{}@{}", trip_id, service_date.format("%Y%m%d")))
+}
+
+pub fn split_instance_key(key: &str) -> Option<(&str, NaiveDate)> {
+    let (trip_id, date) = key.rsplit_once('@')?;
+    Some((trip_id, NaiveDate::parse_from_str(date, "%Y%m%d").ok()?))
 }
